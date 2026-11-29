@@ -12,6 +12,14 @@ on:
         required: true
         default: '20'
 
+# Never run two sessions at once (they would overwrite the same cloud backup)
+concurrency:
+  group: rdp-session
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   rdp:
     runs-on: windows-latest
@@ -32,6 +40,20 @@ jobs:
           if (-not $env:RDP_PASSWORD -or $env:RDP_PASSWORD.Length -lt 12) {
             throw "RDP_PASSWORD missing or shorter than 12 characters"
           }
+          if ($env:RDP_PASSWORD.Contains('"')) {
+            throw 'RDP_PASSWORD must not contain a double quote (it is passed to RustDesk on the command line)'
+          }
+          # Windows rejects passwords that do not use 3 of the 4 character classes.
+          # Fail now instead of halfway through setup.
+          $classes = 0
+          foreach ($re in '[a-z]', '[A-Z]', '\d', '[^a-zA-Z\d]') {
+            if ($env:RDP_PASSWORD -cmatch $re) { $classes++ }
+          }
+          if ($classes -lt 3) {
+            throw 'RDP_PASSWORD must contain at least 3 of: lowercase, uppercase, digit, symbol'
+          }
+          # Remember when the job started so the session can never outlive the job timeout
+          "JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Connect to Tailscale
         uses: tailscale/github-action@v4
@@ -47,10 +69,14 @@ jobs:
             -Name 'fDenyTSConnections' -Value 0
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name 'UserAuthentication' -Value 1
-          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
-          New-NetFirewallRule -DisplayName 'RDP-3389-Any' -Direction Inbound -Protocol TCP `
-            -LocalPort 3389 -Action Allow -Profile Any | Out-Null
+
+          # Only allow RDP from the Tailscale range, not from the whole internet
+          New-NetFirewallRule -DisplayName 'RDP-3389-Tailscale' -Direction Inbound -Protocol TCP `
+            -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Action Allow -Profile Any | Out-Null
+
           Restart-Service -Name TermService -Force
+          # Restarting TermService can leave its dependent RDP service stopped
+          Start-Service -Name UmRdpService -ErrorAction SilentlyContinue
 
           $pw = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
           New-LocalUser -Name 'rdpuser' -Password $pw -PasswordNeverExpires -AccountNeverExpires | Out-Null
@@ -63,13 +89,13 @@ jobs:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          $ProgressPreference = 'SilentlyContinue'
           $rel = Invoke-RestMethod 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest' `
             -Headers @{ 'User-Agent' = 'gh-actions'; 'Authorization' = "Bearer $env:GH_TOKEN" }
           $asset = $rel.assets | Where-Object { $_.name -match '^rustdesk-.*-x86_64\.exe$' } | Select-Object -First 1
           if (-not $asset) { throw 'RustDesk installer not found in latest release' }
           Invoke-WebRequest $asset.browser_download_url -OutFile C:\rustdesk-setup.exe
 
-          # Do NOT use -Wait: the installer leaves RustDesk running and would hang forever
           Start-Process C:\rustdesk-setup.exe -ArgumentList '--silent-install'
 
           $rd = 'C:\Program Files\RustDesk\rustdesk.exe'
@@ -95,7 +121,6 @@ jobs:
           $id = (Invoke-Rd '--get-id')
           if ($id) { $id = $id.Trim() }
           if (-not $id) {
-            # Fallback: read the ID from RustDesk's config file
             $cfgs = @(
               'C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk.toml',
               "$env:APPDATA\RustDesk\config\RustDesk.toml"
@@ -116,8 +141,10 @@ jobs:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: |
           choco install rclone -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'rclone install failed' }
           if (-not (Test-Path 'C:\Program Files\7-Zip\7z.exe')) {
             choco install 7zip -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw '7-Zip install failed' }
           }
           New-Item -ItemType Directory -Force C:\rclone | Out-Null
           Set-Content -Path C:\rclone\rclone.conf -Value $env:RCLONE_CONF -Encoding utf8
@@ -127,6 +154,7 @@ jobs:
           $script = @'
           $ErrorActionPreference = 'Stop'
           $env:RCLONE_CONFIG = 'C:\rclone\rclone.conf'
+          $rcloneBin = 'C:\ProgramData\chocolatey\bin\rclone.exe'
           $remote = 'union:RDP-Backup'
           $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
           $zip = 'C:\save.new.zip'
@@ -135,56 +163,74 @@ jobs:
             throw 'Restore did not finish - refusing to overwrite the cloud backup.'
           }
 
-          Write-Host "Zipping C:\Storage ..."
-          Remove-Item $zip -ErrorAction SilentlyContinue
-          & $sevenZip a -tzip -mx=1 -ssw -r $zip 'C:\Storage\*' | Out-Null
-          if ($LASTEXITCODE -gt 1) { throw "7z failed (exit $LASTEXITCODE)" }
-          & $sevenZip t $zip | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'Zip integrity test failed' }
+          # Only one save at a time (autosave vs. "Save Now" vs. final save).
+          # An exclusive lock file works for every user; a named mutex can be
+          # denied to the non-elevated rdpuser session.
+          $lock = $null
+          $deadline = (Get-Date).AddMinutes(10)
+          while (-not $lock) {
+            try {
+              $lock = [System.IO.File]::Open('C:\save.lock', 'OpenOrCreate', 'ReadWrite', 'None')
+            } catch {
+              if ((Get-Date) -gt $deadline) { throw 'Another save is still running' }
+              Start-Sleep -Seconds 5
+            }
+          }
 
-          Write-Host "Uploading ..."
-          rclone copyto $zip "$remote/save.zip.tmp"
-          if ($LASTEXITCODE -ne 0) { throw 'Upload failed - old backup untouched' }
+          try {
+            Write-Host "Zipping C:\Storage ..."
+            if (Test-Path $zip) { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
+            & $sevenZip a -tzip -mx=1 -ssw -r $zip 'C:\Storage\*' | Out-Null
+            if ($LASTEXITCODE -gt 1) { throw "7z failed (exit $LASTEXITCODE)" }
+            & $sevenZip t $zip | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Zip integrity test failed' }
 
-          # Replace the old zip only after the new one fully uploaded
-          rclone moveto "$remote/save.zip.tmp" "$remote/save.zip"
-          if ($LASTEXITCODE -ne 0) { throw 'Replace step failed' }
+            Write-Host "Uploading ..."
+            & $rcloneBin copyto $zip "$remote/save.zip.tmp"
+            if ($LASTEXITCODE -ne 0) { throw 'Upload failed - old backup untouched' }
 
-          Remove-Item $zip -ErrorAction SilentlyContinue
-          Write-Host "Saved to cloud at $(Get-Date)"
+            & $rcloneBin moveto "$remote/save.zip.tmp" "$remote/save.zip"
+            if ($LASTEXITCODE -ne 0) { throw 'Replace step failed' }
+
+            Remove-Item $zip -ErrorAction SilentlyContinue
+            Write-Host "Saved to cloud at $(Get-Date)"
+          }
+          finally {
+            $lock.Dispose()
+          }
+          $global:LASTEXITCODE = 0
           '@
           Set-Content -Path C:\save.ps1 -Value $script -Encoding utf8
 
       - name: Restore files from cloud
         run: |
           $env:RCLONE_CONFIG = 'C:\rclone\rclone.conf'
+          $rcloneBin = 'C:\ProgramData\chocolatey\bin\rclone.exe'
           $remote = 'union:RDP-Backup'
           $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
 
           New-Item -ItemType Directory -Force C:\Storage | Out-Null
-          rclone mkdir $remote
+          & $rcloneBin mkdir $remote
           if ($LASTEXITCODE -ne 0) { throw "Cannot reach cloud remote - check RCLONE_CONF" }
 
-          $list = rclone lsf $remote --files-only --include 'save.zip'
+          $list = & $rcloneBin lsf $remote --files-only --include 'save.zip'
           if ($LASTEXITCODE -ne 0) { throw "Listing cloud backup failed" }
 
-          if ($list -match 'save.zip') {
+          if ($list -match '^save\.zip$') {
             Write-Host "Backup found - downloading ..."
-            rclone copyto "$remote/save.zip" C:\restore.zip
+            & $rcloneBin copyto "$remote/save.zip" C:\restore.zip
             if ($LASTEXITCODE -ne 0) { throw "Download failed" }
             & $sevenZip x C:\restore.zip -oC:\Storage -y | Out-Null
             if ($LASTEXITCODE -gt 1) { throw "Unzip failed" }
-            Remove-Item C:\restore.zip
+            Remove-Item C:\restore.zip -ErrorAction SilentlyContinue
             Write-Host "Restored files to C:\Storage"
           } else {
             Write-Host "No backup yet - starting fresh."
             Set-Content C:\Storage\README.txt "Put your files here. They are zipped and saved to the cloud automatically."
           }
 
-          # Allow saving only after restore succeeded (protects the old backup)
           New-Item C:\restore_ok.flag -ItemType File | Out-Null
 
-          # Desktop shortcuts for every user
           $ws = New-Object -ComObject WScript.Shell
           $s = $ws.CreateShortcut('C:\Users\Public\Desktop\My Storage.lnk')
           $s.TargetPath = 'C:\Storage'
@@ -194,9 +240,20 @@ jobs:
           $s.Arguments = '-NoExit -ExecutionPolicy Bypass -File C:\save.ps1'
           $s.Save()
 
+          # 7-Zip exit code 1 (warning) is tolerated above, but would otherwise fail this step
+          $global:LASTEXITCODE = 0
+
       - name: Show connection info
         run: |
-          $ip = (& tailscale ip -4 | Select-Object -First 1)
+          # Informational only: a failure here must never abort the session
+          $ip = 'unknown'
+          try {
+            $ts = (Get-Command tailscale -ErrorAction SilentlyContinue).Source
+            if (-not $ts) { $ts = 'C:\Program Files\Tailscale\tailscale.exe' }
+            $ip = (& $ts ip -4 | Select-Object -First 1)
+          } catch {
+            Write-Warning "Could not read Tailscale IP: $_"
+          }
           Write-Host "=============================================="
           Write-Host " RUSTDESK ID: $env:RUSTDESK_ID"
           Write-Host " RUSTDESK PASSWORD: (your RDP_PASSWORD secret)"
@@ -204,26 +261,40 @@ jobs:
           Write-Host " Your files: C:\Storage (or 'My Storage' on Desktop)"
           Write-Host " Use 'Save Now' on Desktop to save manually"
           Write-Host "=============================================="
+          $global:LASTEXITCODE = 0
 
       - name: Keep session alive (with autosave)
         env:
           DURATION: ${{ github.event.inputs.duration }}
           AUTOSAVE: ${{ github.event.inputs.autosave }}
         run: |
-          $minutes = [Math]::Min([Math]::Max([int]$env:DURATION, 1), 330)
-          $every   = [Math]::Max([int]$env:AUTOSAVE, 5)
-          $end  = (Get-Date).AddMinutes($minutes)
+          $minutes = 0
+          if (-not [int]::TryParse($env:DURATION, [ref]$minutes)) { $minutes = 60 }
+          $minutes = [Math]::Min([Math]::Max($minutes, 1), 330)
+
+          $every = 0
+          if (-not [int]::TryParse($env:AUTOSAVE, [ref]$every)) { $every = 20 }
+          $every = [Math]::Max($every, 5)
+
+          # Setup time counts against the job timeout, so stop early enough
+          # to leave room for the final save.
+          $jobStart = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:JOB_START).LocalDateTime
+          $hardStop = $jobStart.AddMinutes(340)
+          $end = (Get-Date).AddMinutes($minutes)
+          if ($end -gt $hardStop) { $end = $hardStop }
           $next = (Get-Date).AddMinutes($every)
-          Write-Host "Session active for $minutes minutes (until $end)."
+          Write-Host "Session active until $end."
 
           while ((Get-Date) -lt $end) {
             Start-Sleep -Seconds 30
             if ((Get-Date) -ge $next) {
               try { & C:\save.ps1 } catch { Write-Warning "Autosave failed: $_" }
+              $global:LASTEXITCODE = 0   # a failed autosave must not fail the whole step
               $next = (Get-Date).AddMinutes($every)
             }
           }
           Write-Host "Time is up."
+          $global:LASTEXITCODE = 0
 
       - name: Final save to cloud
         if: always()
