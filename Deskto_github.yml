@@ -1,0 +1,181 @@
+name: Desktop_github
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Session duration in minutes (1-330)'
+        required: true
+        default: '60'
+      autosave:
+        description: 'Autosave to cloud every N minutes (min 5)'
+        required: true
+        default: '20'
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Validate secrets
+        env:
+          TAILSCALE_KEY: ${{ secrets.TAILSCALE_KEY }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if (-not $env:TAILSCALE_KEY) { throw "Secret TAILSCALE_KEY is missing" }
+          if (-not $env:RCLONE_CONF)   { throw "Secret RCLONE_CONF is missing" }
+          if (-not $env:RDP_PASSWORD -or $env:RDP_PASSWORD.Length -lt 12) {
+            throw "RDP_PASSWORD missing or shorter than 12 characters"
+          }
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_KEY }}
+          hostname: gh-rdp-${{ github.run_id }}
+
+      - name: Enable RDP and create user
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 1
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          New-NetFirewallRule -DisplayName 'RDP-3389-Any' -Direction Inbound -Protocol TCP `
+            -LocalPort 3389 -Action Allow -Profile Any | Out-Null
+          Restart-Service -Name TermService -Force
+
+          $pw = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          New-LocalUser -Name 'rdpuser' -Password $pw -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          Add-LocalGroupMember -Group 'Administrators' -Member 'rdpuser'
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'rdpuser'
+
+      - name: Install rclone and 7-Zip
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          choco install rclone -y --no-progress
+          if (-not (Test-Path 'C:\Program Files\7-Zip\7z.exe')) {
+            choco install 7zip -y --no-progress
+          }
+          New-Item -ItemType Directory -Force C:\rclone | Out-Null
+          Set-Content -Path C:\rclone\rclone.conf -Value $env:RCLONE_CONF -Encoding utf8
+
+      - name: Create save script
+        run: |
+          $script = @'
+          $ErrorActionPreference = 'Stop'
+          $env:RCLONE_CONFIG = 'C:\rclone\rclone.conf'
+          $remote = 'union:RDP-Backup'
+          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+          $zip = 'C:\save.new.zip'
+
+          if (-not (Test-Path 'C:\restore_ok.flag')) {
+            throw 'Restore did not finish - refusing to overwrite the cloud backup.'
+          }
+
+          Write-Host "Zipping C:\Storage ..."
+          Remove-Item $zip -ErrorAction SilentlyContinue
+          & $sevenZip a -tzip -mx=1 -ssw -r $zip 'C:\Storage\*' | Out-Null
+          if ($LASTEXITCODE -gt 1) { throw "7z failed (exit $LASTEXITCODE)" }
+          & $sevenZip t $zip | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Zip integrity test failed' }
+
+          Write-Host "Uploading ..."
+          rclone copyto $zip "$remote/save.zip.tmp"
+          if ($LASTEXITCODE -ne 0) { throw 'Upload failed - old backup untouched' }
+
+          # Replace the old zip only after the new one fully uploaded
+          rclone moveto "$remote/save.zip.tmp" "$remote/save.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Replace step failed' }
+
+          Remove-Item $zip -ErrorAction SilentlyContinue
+          Write-Host "Saved to cloud at $(Get-Date)"
+          '@
+          Set-Content -Path C:\save.ps1 -Value $script -Encoding utf8
+
+      - name: Restore files from cloud
+        run: |
+          $env:RCLONE_CONFIG = 'C:\rclone\rclone.conf'
+          $remote = 'union:RDP-Backup'
+          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+
+          New-Item -ItemType Directory -Force C:\Storage | Out-Null
+          rclone mkdir $remote
+          if ($LASTEXITCODE -ne 0) { throw "Cannot reach cloud remote - check RCLONE_CONF" }
+
+          $list = rclone lsf $remote --files-only --include 'save.zip'
+          if ($LASTEXITCODE -ne 0) { throw "Listing cloud backup failed" }
+
+          if ($list -match 'save.zip') {
+            Write-Host "Backup found - downloading ..."
+            rclone copyto "$remote/save.zip" C:\restore.zip
+            if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+            & $sevenZip x C:\restore.zip -oC:\Storage -y | Out-Null
+            if ($LASTEXITCODE -gt 1) { throw "Unzip failed" }
+            Remove-Item C:\restore.zip
+            Write-Host "Restored files to C:\Storage"
+          } else {
+            Write-Host "No backup yet - starting fresh."
+            Set-Content C:\Storage\README.txt "Put your files here. They are zipped and saved to the cloud automatically."
+          }
+
+          # Allow saving only after restore succeeded (protects the old backup)
+          New-Item C:\restore_ok.flag -ItemType File | Out-Null
+
+          # Desktop shortcuts for every user
+          $ws = New-Object -ComObject WScript.Shell
+          $s = $ws.CreateShortcut('C:\Users\Public\Desktop\My Storage.lnk')
+          $s.TargetPath = 'C:\Storage'
+          $s.Save()
+          $s = $ws.CreateShortcut('C:\Users\Public\Desktop\Save Now.lnk')
+          $s.TargetPath = 'C:\Program Files\PowerShell\7\pwsh.exe'
+          $s.Arguments = '-NoExit -ExecutionPolicy Bypass -File C:\save.ps1'
+          $s.Save()
+
+      - name: Show connection info
+        run: |
+          $ip = (& tailscale ip -4 | Select-Object -First 1)
+          Write-Host "=============================================="
+          Write-Host " Connect with Remote Desktop to: $ip"
+          Write-Host " Username: rdpuser"
+          Write-Host " Password: (your RDP_PASSWORD secret)"
+          Write-Host " Your files: C:\Storage (or 'My Storage' on Desktop)"
+          Write-Host " Use 'Save Now' on Desktop to save manually"
+          Write-Host "=============================================="
+
+      - name: Keep session alive (with autosave)
+        env:
+          DURATION: ${{ github.event.inputs.duration }}
+          AUTOSAVE: ${{ github.event.inputs.autosave }}
+        run: |
+          $minutes = [Math]::Min([Math]::Max([int]$env:DURATION, 1), 330)
+          $every   = [Math]::Max([int]$env:AUTOSAVE, 5)
+          $end  = (Get-Date).AddMinutes($minutes)
+          $next = (Get-Date).AddMinutes($every)
+          Write-Host "Session active for $minutes minutes (until $end)."
+
+          while ((Get-Date) -lt $end) {
+            Start-Sleep -Seconds 30
+            if ((Get-Date) -ge $next) {
+              try { & C:\save.ps1 } catch { Write-Warning "Autosave failed: $_" }
+              $next = (Get-Date).AddMinutes($every)
+            }
+          }
+          Write-Host "Time is up."
+
+      - name: Final save to cloud
+        if: always()
+        run: |
+          if (Test-Path C:\restore_ok.flag) {
+            & C:\save.ps1
+          } else {
+            Write-Host "Restore never completed - skipping save to protect the backup."
+          }
