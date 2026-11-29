@@ -57,6 +57,31 @@ jobs:
           Add-LocalGroupMember -Group 'Administrators' -Member 'rdpuser'
           Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'rdpuser'
 
+      - name: Install RustDesk
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rel = Invoke-RestMethod 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest' `
+            -Headers @{ 'User-Agent' = 'gh-actions'; 'Authorization' = "Bearer $env:GH_TOKEN" }
+          $asset = $rel.assets | Where-Object { $_.name -match '^rustdesk-.*-x86_64\.exe$' } | Select-Object -First 1
+          if (-not $asset) { throw 'RustDesk installer not found in latest release' }
+          Invoke-WebRequest $asset.browser_download_url -OutFile C:\rustdesk-setup.exe
+          Start-Process C:\rustdesk-setup.exe -ArgumentList '--silent-install' -Wait
+          Start-Sleep -Seconds 20
+
+          $rd = 'C:\Program Files\RustDesk\rustdesk.exe'
+          if (-not (Test-Path $rd)) { throw 'RustDesk did not install' }
+          Start-Service -Name RustDesk -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+
+          & $rd --password $env:RDP_PASSWORD | Out-Null
+          Start-Sleep -Seconds 3
+          $id = (& $rd --get-id | Out-String).Trim()
+          if (-not $id) { throw 'Could not read RustDesk ID' }
+          "RUSTDESK_ID=$id" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RustDesk installed. ID: $id"
+
       - name: Install rclone and 7-Zip
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
@@ -144,9 +169,9 @@ jobs:
         run: |
           $ip = (& tailscale ip -4 | Select-Object -First 1)
           Write-Host "=============================================="
-          Write-Host " Connect with Remote Desktop to: $ip"
-          Write-Host " Username: rdpuser"
-          Write-Host " Password: (your RDP_PASSWORD secret)"
+          Write-Host " RUSTDESK ID: $env:RUSTDESK_ID"
+          Write-Host " RUSTDESK PASSWORD: (your RDP_PASSWORD secret)"
+          Write-Host " (Backup option) Windows RDP: $ip  user rdpuser"
           Write-Host " Your files: C:\Storage (or 'My Storage' on Desktop)"
           Write-Host " Use 'Save Now' on Desktop to save manually"
           Write-Host "=============================================="
