@@ -58,6 +58,7 @@ jobs:
           Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'rdpuser'
 
       - name: Install RustDesk
+        timeout-minutes: 8
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
           GH_TOKEN: ${{ github.token }}
@@ -67,17 +68,45 @@ jobs:
           $asset = $rel.assets | Where-Object { $_.name -match '^rustdesk-.*-x86_64\.exe$' } | Select-Object -First 1
           if (-not $asset) { throw 'RustDesk installer not found in latest release' }
           Invoke-WebRequest $asset.browser_download_url -OutFile C:\rustdesk-setup.exe
-          Start-Process C:\rustdesk-setup.exe -ArgumentList '--silent-install' -Wait
-          Start-Sleep -Seconds 20
+
+          # Do NOT use -Wait: the installer leaves RustDesk running and would hang forever
+          Start-Process C:\rustdesk-setup.exe -ArgumentList '--silent-install'
 
           $rd = 'C:\Program Files\RustDesk\rustdesk.exe'
-          if (-not (Test-Path $rd)) { throw 'RustDesk did not install' }
+          $waited = 0
+          while (-not (Test-Path $rd) -and $waited -lt 180) { Start-Sleep -Seconds 5; $waited += 5 }
+          if (-not (Test-Path $rd)) { throw 'RustDesk did not install in time' }
+          Start-Sleep -Seconds 20
           Start-Service -Name RustDesk -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 5
 
-          & $rd --password $env:RDP_PASSWORD | Out-Null
+          function Invoke-Rd($argLine) {
+            $out = 'C:\rd_out.txt'
+            Remove-Item $out -ErrorAction SilentlyContinue
+            $pr = Start-Process $rd -ArgumentList $argLine -PassThru -NoNewWindow -RedirectStandardOutput $out
+            if (-not $pr.WaitForExit(30000)) { try { $pr.Kill() } catch {} }
+            if (Test-Path $out) { return (Get-Content $out -Raw) }
+            return ''
+          }
+
+          Invoke-Rd ('--password "' + $env:RDP_PASSWORD + '"') | Out-Null
           Start-Sleep -Seconds 3
-          $id = (& $rd --get-id | Out-String).Trim()
+
+          $id = (Invoke-Rd '--get-id')
+          if ($id) { $id = $id.Trim() }
+          if (-not $id) {
+            # Fallback: read the ID from RustDesk's config file
+            $cfgs = @(
+              'C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk.toml',
+              "$env:APPDATA\RustDesk\config\RustDesk.toml"
+            )
+            foreach ($c in $cfgs) {
+              if (Test-Path $c) {
+                $m = Select-String -Path $c -Pattern "^id\s*=\s*'?(\d+)'?" | Select-Object -First 1
+                if ($m) { $id = $m.Matches[0].Groups[1].Value; break }
+              }
+            }
+          }
           if (-not $id) { throw 'Could not read RustDesk ID' }
           "RUSTDESK_ID=$id" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "RustDesk installed. ID: $id"
