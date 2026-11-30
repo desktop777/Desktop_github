@@ -149,6 +149,8 @@ jobs:
           New-Item -ItemType Directory -Force C:\rclone | Out-Null
           Set-Content -Path C:\rclone\rclone.conf -Value $env:RCLONE_CONF -Encoding utf8
 
+      # Saves by syncing the C:\Storage folder (only changed files are
+      # uploaded) instead of zipping the whole folder every time.
       - name: Create save script
         run: |
           $script = @'
@@ -156,8 +158,6 @@ jobs:
           $env:RCLONE_CONFIG = 'C:\rclone\rclone.conf'
           $rcloneBin = 'C:\ProgramData\chocolatey\bin\rclone.exe'
           $remote = 'union:RDP-Backup'
-          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
-          $zip = 'C:\save.new.zip'
 
           if (-not (Test-Path 'C:\restore_ok.flag')) {
             throw 'Restore did not finish - refusing to overwrite the cloud backup.'
@@ -178,21 +178,19 @@ jobs:
           }
 
           try {
-            Write-Host "Zipping C:\Storage ..."
-            if (Test-Path $zip) { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
-            & $sevenZip a -tzip -mx=1 -ssw -r $zip 'C:\Storage\*' | Out-Null
-            if ($LASTEXITCODE -gt 1) { throw "7z failed (exit $LASTEXITCODE)" }
-            & $sevenZip t $zip | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Zip integrity test failed' }
-
-            Write-Host "Uploading ..."
-            & $rcloneBin copyto $zip "$remote/save.zip.tmp"
-            if ($LASTEXITCODE -ne 0) { throw 'Upload failed - old backup untouched' }
-
-            & $rcloneBin moveto "$remote/save.zip.tmp" "$remote/save.zip"
-            if ($LASTEXITCODE -ne 0) { throw 'Replace step failed' }
-
-            Remove-Item $zip -ErrorAction SilentlyContinue
+            Write-Host "Syncing C:\Storage to the cloud (only changed files are uploaded) ..."
+            # Files deleted or replaced locally are moved to _deleted in the cloud
+            # (one previous copy kept) instead of being lost for good.
+            $rcArgs = @(
+              'sync', 'C:\Storage', "$remote/Storage",
+              "--backup-dir=$remote/_deleted",
+              '--transfers', '8', '--checkers', '16',
+              '--stats', '1m', '--stats-one-line', '--stats-log-level', 'NOTICE'
+            )
+            & $rcloneBin @rcArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "Sync reported errors (exit $LASTEXITCODE). Some files may be locked - close Steam/games and save again."
+            }
             Write-Host "Saved to cloud at $(Get-Date)"
           }
           finally {
@@ -202,6 +200,8 @@ jobs:
           '@
           Set-Content -Path C:\save.ps1 -Value $script -Encoding utf8
 
+      # Restores the synced folder. An old save.zip backup is still
+      # restored once if no synced folder exists yet.
       - name: Restore files from cloud
         run: |
           $env:RCLONE_CONFIG = 'C:\rclone\rclone.conf'
@@ -213,11 +213,19 @@ jobs:
           & $rcloneBin mkdir $remote
           if ($LASTEXITCODE -ne 0) { throw "Cannot reach cloud remote - check RCLONE_CONF" }
 
-          $list = & $rcloneBin lsf $remote --files-only --include 'save.zip'
+          $dirs = & $rcloneBin lsf $remote --dirs-only
+          if ($LASTEXITCODE -ne 0) { throw "Listing cloud backup failed" }
+          $files = & $rcloneBin lsf $remote --files-only --include 'save.zip'
           if ($LASTEXITCODE -ne 0) { throw "Listing cloud backup failed" }
 
-          if ($list -match '^save\.zip$') {
-            Write-Host "Backup found - downloading ..."
+          if ($dirs -contains 'Storage/') {
+            Write-Host "Synced backup found - downloading (this can take a while for big files) ..."
+            & $rcloneBin copy "$remote/Storage" C:\Storage `
+              --transfers 8 --checkers 16 --stats 1m --stats-one-line --stats-log-level NOTICE
+            if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+            Write-Host "Restored files to C:\Storage"
+          } elseif ($files -match '^save\.zip$') {
+            Write-Host "Old zip backup found - restoring it once ..."
             & $rcloneBin copyto "$remote/save.zip" C:\restore.zip
             if ($LASTEXITCODE -ne 0) { throw "Download failed" }
             & $sevenZip x C:\restore.zip -oC:\Storage -y | Out-Null
@@ -226,7 +234,7 @@ jobs:
             Write-Host "Restored files to C:\Storage"
           } else {
             Write-Host "No backup yet - starting fresh."
-            Set-Content C:\Storage\README.txt "Put your files here. They are zipped and saved to the cloud automatically."
+            Set-Content C:\Storage\README.txt "Put your files here. They are saved to the cloud automatically."
           }
 
           New-Item C:\restore_ok.flag -ItemType File | Out-Null
@@ -241,6 +249,62 @@ jobs:
           $s.Save()
 
           # 7-Zip exit code 1 (warning) is tolerated above, but would otherwise fail this step
+          $global:LASTEXITCODE = 0
+
+      # NEW: makes Desktop, Documents, Downloads, Pictures, Videos and Music
+      # live inside C:\Storage, so they are saved without you having to think
+      # about it. A failure here only prints a warning; the session continues.
+      - name: Redirect user folders into C:\Storage
+        run: |
+          try {
+            $base = 'C:\Storage\UserFolders'
+            # Remove a line below if you do not want that folder saved.
+            $folders = [ordered]@{
+              'Desktop'                                = 'Desktop'
+              'Personal'                               = 'Documents'
+              '{374DE290-123F-4565-9164-39C4925E467B}' = 'Downloads'
+              'My Pictures'                            = 'Pictures'
+              'My Video'                               = 'Videos'
+              'My Music'                               = 'Music'
+            }
+            foreach ($name in $folders.Values) {
+              New-Item -ItemType Directory -Force "$base\$name" | Out-Null
+            }
+
+            $key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+            function Set-Redirects($root) {
+              foreach ($k in $folders.Keys) {
+                Set-ItemProperty -Path "$root\$key" -Name $k -Value "$base\$($folders[$k])" -Type ExpandString
+              }
+            }
+
+            # The current user (runneradmin)
+            Set-Redirects 'HKCU:'
+
+            # The default profile, so rdpuser gets the redirected folders from its very first login
+            reg.exe load HKLM\TempDefault 'C:\Users\Default\NTUSER.DAT' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not load the default user profile' }
+            try {
+              Set-Redirects 'HKLM:\TempDefault'
+            } finally {
+              for ($i = 0; $i -lt 5; $i++) {
+                [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+                reg.exe unload HKLM\TempDefault 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) { break }
+                Start-Sleep -Seconds 2
+              }
+            }
+
+            # Optional: if Steam is installed to its default folder, it lands in C:\Storage anyway
+            New-Item -ItemType Directory -Force 'C:\Storage\Steam' | Out-Null
+            $steamDefault = 'C:\Program Files (x86)\Steam'
+            if (-not (Test-Path $steamDefault)) {
+              New-Item -ItemType Junction -Path $steamDefault -Target 'C:\Storage\Steam' | Out-Null
+            }
+            Write-Host "User folders redirected to $base"
+          } catch {
+            Write-Warning "Folder redirect failed (session continues): $_"
+          }
           $global:LASTEXITCODE = 0
 
       - name: Show connection info
